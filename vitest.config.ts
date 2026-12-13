@@ -1,0 +1,13 @@
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    include: ['tests/**/*.test.ts'],
+    testTimeout: 35_000,
+    hookTimeout: 25_000,
+    fileParallelism: false,
+    sequence: {
+      concurrent: false,
+    },
+  },
+});
