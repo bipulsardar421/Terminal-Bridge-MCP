@@ -170,6 +170,23 @@ async function startRendererMode(sessionId: string): Promise<void> {
       }
       await view.waitForIdle();
     },
+    getMetrics: () => view.getGridMetrics(container),
+    scrollViewport: async (direction: 'up' | 'down', lines: number) => {
+      const res = view.scrollViewport(direction, lines);
+      await view.waitForIdle();
+      return res;
+    },
+    handleNonTrackingMouse: async (options: {
+      action: string;
+      col: number;
+      row: number;
+      toCol?: number;
+      toRow?: number;
+    }) => {
+      const res = view.handleNonTrackingMouse(options);
+      await view.waitForIdle();
+      return res;
+    },
   };
 
   (window as unknown as { __TERMINAL_BRIDGE_RENDERER__: typeof bridge }).__TERMINAL_BRIDGE_RENDERER__ =

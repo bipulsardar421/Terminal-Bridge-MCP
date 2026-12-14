@@ -1,7 +1,10 @@
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig, PROJECT_ROOT } from '../src/config/index.js';
+import { parseShortcut, resolveKeySequence } from '../src/terminal/key-mapper.js';
+import { encodeMouseSequence, isMouseEventTracked } from '../src/terminal/mouse-mapper.js';
 import { TerminalManager } from '../src/terminal/terminal-manager.js';
+import { VtModeTracker } from '../src/terminal/vt-modes.js';
 import { TerminalBridgeError } from '../src/utils/errors.js';
 
 async function waitForOutput(
@@ -172,5 +175,94 @@ describe('Terminal Engine & PTY Session Manager', () => {
     expect(approvals).toHaveLength(1);
     session.rejectPendingInput(approvals[0].id);
     expect(session.getPendingApprovals()).toHaveLength(0);
+
+    await expect(
+      session.sendKeyboard({
+        action: 'type',
+        text: 'rmdir /s /q C:\\temp_fake_dir_kb',
+        pressEnter: true,
+      }),
+    ).rejects.toThrowError(/requires user approval/i);
+    expect(session.getPendingApprovals()).toHaveLength(1);
+    session.rejectPendingInput(session.getPendingApprovals()[0].id);
+  });
+
+  it('tracks VT DEC private modes across chunk splits and resolves keyboard/mouse sequences cleanly', async () => {
+    const tracker = new VtModeTracker();
+    tracker.feed('\x1b[?1049h\x1b[?1');
+    tracker.feed('h\x1b[?1003;1006h\x1b[?2004h');
+
+    expect(tracker.getSnapshot()).toMatchObject({
+      alternateScreen: true,
+      applicationCursorKeys: true,
+      mouseTracking: 'any',
+      mouseEncoding: 'sgr',
+      bracketedPaste: true,
+    });
+
+    tracker.feed('\x1bc');
+    expect(tracker.getSnapshot().mouseTracking).toBe('none');
+    expect(tracker.getSnapshot().applicationCursorKeys).toBe(false);
+
+    expect(resolveKeySequence({ key: 'F2' })).toBe('\x1bOQ');
+    expect(resolveKeySequence({ key: 'SHIFT_TAB' })).toBe('\x1b[Z');
+    expect(resolveKeySequence({ key: 'UP', applicationCursorKeys: true })).toBe('\x1bOA');
+    expect(resolveKeySequence({ key: 'RIGHT', modifiers: ['ctrl'] })).toBe('\x1b[1;5C');
+    expect(parseShortcut('Ctrl+Shift+Right')).toEqual({
+      key: 'Right',
+      modifiers: ['ctrl', 'shift'],
+    });
+    expect(resolveKeySequence({ ...parseShortcut('Alt+x') })).toBe('\x1bx');
+
+    expect(
+      encodeMouseSequence({
+        eventType: 'press',
+        button: 'left',
+        col: 12,
+        row: 6,
+        encoding: 'sgr',
+      }),
+    ).toBe('\x1b[<0;12;6M');
+    expect(
+      encodeMouseSequence({
+        eventType: 'release',
+        button: 'left',
+        col: 12,
+        row: 6,
+        encoding: 'sgr',
+      }),
+    ).toBe('\x1b[<0;12;6m');
+    expect(
+      encodeMouseSequence({
+        eventType: 'wheel',
+        button: 'none',
+        col: 5,
+        row: 5,
+        scrollDirection: 'up',
+        modifiers: ['ctrl'],
+        encoding: 'sgr',
+      }),
+    ).toBe('\x1b[<80;5;5M');
+    expect(isMouseEventTracked('vt200', 'move', 'left')).toBe(false);
+    expect(isMouseEventTracked('drag', 'move', 'left')).toBe(true);
+
+    // Ensure sendPtyMouse does not inject garbage into a non-tracking plain shell.
+    const manager = createManager();
+    const session = manager.createSession({ shell: 'cmd', cols: 80, rows: 24 });
+    const mouseRes = await session.sendPtyMouse({ action: 'click', col: 5, row: 5 });
+    expect(mouseRes.deliveredToPty).toBe(false);
+    expect(mouseRes.bytesWritten).toBe(0);
+
+    const beforeKbSeq = session.read().seq;
+    await session.sendKeyboard({
+      action: 'type',
+      text: 'echo KEYBOARD_ENGINE_OK',
+      pressEnter: true,
+    });
+    const out = await waitForOutput(
+      () => session.read({ since: beforeKbSeq }).text,
+      'KEYBOARD_ENGINE_OK',
+    );
+    expect(out).toContain('KEYBOARD_ENGINE_OK');
   });
 });

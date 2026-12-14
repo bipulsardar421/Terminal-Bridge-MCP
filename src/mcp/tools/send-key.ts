@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { TerminalKeySchema } from '../../terminal/key-mapper.js';
+import { KeyModifierSchema, TerminalKeySchema } from '../../terminal/key-mapper.js';
 import { toMcpErrorResult } from '../../utils/errors.js';
 import type { TerminalBridgeBackend } from '../backend.js';
 
@@ -8,8 +8,12 @@ export const SendKeyToolInputSchema = z
   .object({
     sessionId: z.string().min(1).describe('Target terminal session ID.'),
     key: TerminalKeySchema.optional().describe(
-      'Named special key: ENTER, ESCAPE, TAB, BACKSPACE, UP, DOWN, LEFT, RIGHT, HOME, END, PAGE_UP, PAGE_DOWN, CTRL_C, CTRL_D, CTRL_Z, CTRL_L, CTRL_A, CTRL_E, DELETE, or SPACE.',
+      'Named special key: ENTER, ESCAPE, TAB, SHIFT_TAB, BACKSPACE, INSERT, DELETE, SPACE, UP, DOWN, LEFT, RIGHT, HOME, END, PAGE_UP, PAGE_DOWN, F1-F12, CTRL_C, CTRL_D, CTRL_Z, CTRL_L, CTRL_A, or CTRL_E.',
     ),
+    modifiers: z
+      .array(KeyModifierSchema)
+      .optional()
+      .describe('Optional modifier keys held with the key: ctrl, alt, shift.'),
     rawSequence: z
       .string()
       .min(1)
@@ -22,6 +26,11 @@ export const SendKeyToolInputSchema = z
       .max(100)
       .optional()
       .describe('Optional number of times to repeat the key (1-100).'),
+    respectApplicationCursor: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe('Automatically use SS3 (ESC O A..D) when the TUI has DECCKM enabled. Defaults to true.'),
   })
   .refine((data) => Boolean(data.key || data.rawSequence), {
     message: 'Provide either "key" or "rawSequence".',
@@ -33,12 +42,18 @@ export function registerSendKeyTool(server: McpServer, backend: TerminalBridgeBa
     {
       title: 'Send Special Key',
       description:
-        'Send a special keyboard input (arrows, Enter, Escape, Tab, Ctrl+C, etc.) or raw VT key sequence to a running terminal.',
+        'Send a special keyboard input (arrows, Enter, Escape, Tab, Shift+Tab, F1-F12, Ctrl+C, etc., optionally with ctrl/alt/shift modifiers) or raw VT key sequence to a running terminal.',
       inputSchema: SendKeyToolInputSchema,
     },
-    async ({ sessionId, key, rawSequence, repeat }) => {
+    async ({ sessionId, key, modifiers, rawSequence, repeat, respectApplicationCursor }) => {
       try {
-        const result = await backend.sendKey(sessionId, { key, rawSequence, repeat });
+        const result = await backend.sendKey(sessionId, {
+          key,
+          modifiers,
+          rawSequence,
+          repeat,
+          respectApplicationCursor,
+        });
         return {
           content: [
             {
@@ -47,6 +62,7 @@ export function registerSendKeyTool(server: McpServer, backend: TerminalBridgeBa
                 {
                   sessionId,
                   key: key ?? null,
+                  modifiers: modifiers ?? [],
                   ...result,
                 },
                 null,

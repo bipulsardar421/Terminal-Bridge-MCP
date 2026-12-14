@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTerminalBridgeApp, type TerminalBridgeApp } from '../src/app.js';
 import { loadConfig, PROJECT_ROOT } from '../src/config/index.js';
-import { LocalTerminalBridgeBackend } from '../src/mcp/backend.js';
+import { LocalTerminalBridgeBackend, RemoteHttpBridgeBackend } from '../src/mcp/backend.js';
 import { mountStreamableHttpMcp } from '../src/mcp/http-transport.js';
 
 function parseTextToolPayload(result: { content: Array<{ type: string; text?: string }> }) {
@@ -64,7 +64,7 @@ describe('MCP Server, Tools, Schema Validation & Transports', () => {
     expect(apiRes.headers.get('access-control-allow-origin')).toBe('https://example.com');
   });
 
-  it('exposes all 10 tools over Streamable HTTP MCP without authorization headers, validates schemas, and handles terminal lifecycle', async () => {
+  it('exposes all 12 tools over Streamable HTTP MCP without authorization headers, validates schemas, and handles terminal lifecycle', async () => {
     const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`));
 
     const client = new Client({ name: 'vitest-http-client', version: '1.0.0' });
@@ -77,7 +77,9 @@ describe('MCP Server, Tools, Schema Validation & Transports', () => {
         'terminal_clear',
         'terminal_close',
         'terminal_create',
+        'terminal_keyboard',
         'terminal_list',
+        'terminal_mouse',
         'terminal_read',
         'terminal_resize',
         'terminal_screenshot',
@@ -86,12 +88,18 @@ describe('MCP Server, Tools, Schema Validation & Transports', () => {
         'terminal_write',
       ]);
 
-      // 1. Validate schema rejection (missing required sessionId / invalid key).
+      // 1. Validate schema rejection (missing required sessionId / invalid key / invalid mouse coords).
       const badSendKey = await client.callTool({
         name: 'terminal_send_key',
         arguments: { sessionId: 'tb_InvalidButFormat', key: 'NOT_A_REAL_KEY' },
       });
       expect(badSendKey.isError).toBe(true);
+
+      const badMouse = await client.callTool({
+        name: 'terminal_mouse',
+        arguments: { sessionId: 'tb_InvalidButFormat', action: 'click', col: 5 },
+      });
+      expect(badMouse.isError).toBe(true);
 
       const missingSession = await client.callTool({
         name: 'terminal_status',
@@ -163,7 +171,73 @@ describe('MCP Server, Tools, Schema Validation & Transports', () => {
       }
       expect(readText).toContain('MCP_HTTP_OK_77');
 
-      // 6. Resize and check status
+      // 6. Test terminal_keyboard (sequence + shortcut) and REST /keyboard + /mouse endpoints
+      const seqBeforeKb = parseTextToolPayload(
+        (await client.callTool({
+          name: 'terminal_read',
+          arguments: { sessionId },
+        })) as { content: Array<{ type: string; text?: string }> },
+      ).seq as number;
+
+      const kbRes = await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: {
+          sessionId,
+          action: 'sequence',
+          steps: [
+            { type: 'text', text: 'echo KEYBOARD_MCP_99' },
+            { type: 'wait', ms: 20 },
+            { type: 'key', key: 'ENTER' },
+          ],
+        },
+      });
+      expect(kbRes.isError).toBeFalsy();
+
+      let kbRead = '';
+      const kbDeadline = Date.now() + 8000;
+      while (Date.now() < kbDeadline) {
+        const readData = parseTextToolPayload(
+          (await client.callTool({
+            name: 'terminal_read',
+            arguments: { sessionId, since: seqBeforeKb },
+          })) as { content: Array<{ type: string; text?: string }> },
+        );
+        kbRead = String(readData.text ?? '');
+        if (kbRead.includes('KEYBOARD_MCP_99')) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(kbRead).toContain('KEYBOARD_MCP_99');
+
+      const restKbRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/keyboard`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'shortcut', shortcut: 'Ctrl+L' }),
+      });
+      expect(restKbRes.status).toBe(200);
+
+      const restMouseRes = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/mouse`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'click', col: 4, row: 4 }),
+      });
+      expect(restMouseRes.status).toBe(200);
+      const restMouseJson = (await restMouseRes.json()) as { deliveredToPty: boolean; mode: string };
+      expect(restMouseJson.deliveredToPty).toBe(false);
+
+      const remoteBackend = new RemoteHttpBridgeBackend(baseUrl, authToken);
+      const remoteKb = await remoteBackend.keyboard(sessionId, {
+        action: 'press',
+        key: 'SPACE',
+      });
+      expect(remoteKb.bytesWritten).toBe(1);
+      const remoteMouse = await remoteBackend.mouse(sessionId, {
+        action: 'click',
+        col: 2,
+        row: 2,
+      });
+      expect(remoteMouse.deliveredToPty).toBe(false);
+
+      // 7. Resize and check status
       const resizeRes = await client.callTool({
         name: 'terminal_resize',
         arguments: { sessionId, cols: 110, rows: 34 },
@@ -237,20 +311,111 @@ describe('MCP Server, Tools, Schema Validation & Transports', () => {
 
     try {
       const tools = await client.listTools();
-      expect(tools.tools.length).toBe(10);
+      const toolNames = tools.tools.map((t) => t.name);
+      expect(tools.tools.length).toBe(12);
+      expect(toolNames).toContain('terminal_keyboard');
+      expect(toolNames).toContain('terminal_mouse');
 
       const createdRes = await client.callTool({
         name: 'terminal_create',
-        arguments: { shell: 'powershell', cols: 80, rows: 24 },
+        arguments: { shell: 'powershell', cols: 90, rows: 26 },
       });
       const created = parseTextToolPayload(
         createdRes as { content: Array<{ type: string; text?: string }> },
       );
-      expect(created.sessionId).toMatch(/^tb_/);
+      const sessionId = created.sessionId as string;
+      expect(sessionId).toMatch(/^tb_/);
+
+      // Verify terminal_keyboard and terminal_mouse work over STDIO dist/mcp/stdio.js
+      const tuiPath = path.join(PROJECT_ROOT, 'tests', 'fixtures', 'mouse-tui.mjs');
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: {
+          sessionId,
+          action: 'type',
+          text: `node "${tuiPath}"`,
+          pressEnter: true,
+        },
+      });
+
+      let tuiReady = false;
+      const readyDeadline = Date.now() + 10_000;
+      while (Date.now() < readyDeadline) {
+        const readData = parseTextToolPayload(
+          (await client.callTool({
+            name: 'terminal_read',
+            arguments: { sessionId },
+          })) as { content: Array<{ type: string; text?: string }> },
+        );
+        if (String(readData.text ?? '').includes('TERMINALBRIDGE MOUSE + KEYBOARD TUI TEST')) {
+          tuiReady = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(tuiReady).toBe(true);
+
+      const statusData = parseTextToolPayload(
+        (await client.callTool({
+          name: 'terminal_status',
+          arguments: { sessionId },
+        })) as { content: Array<{ type: string; text?: string }> },
+      );
+      expect((statusData.modes as { mouseTracking: string }).mouseTracking).toBe('any');
+
+      const moveData = parseTextToolPayload(
+        (await client.callTool({
+          name: 'terminal_mouse',
+          arguments: { sessionId, action: 'move', col: 5, row: 4 },
+        })) as { content: Array<{ type: string; text?: string }> },
+      );
+      expect(moveData.deliveredToPty).toBe(true);
+      expect(moveData.sequencesSent).toEqual(['"\\u001b[<35;5;4M"']);
+
+      await client.callTool({
+        name: 'terminal_mouse',
+        arguments: { sessionId, action: 'click', col: 10, row: 6 },
+      });
+      await client.callTool({
+        name: 'terminal_mouse',
+        arguments: { sessionId, action: 'scroll', col: 10, row: 6, scrollDirection: 'up', scrollAmount: 2 },
+      });
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'shortcut', shortcut: 'Shift+Tab' },
+      });
+
+      let updatedText = '';
+      const updateDeadline = Date.now() + 6000;
+      while (Date.now() < updateDeadline) {
+        const readData = parseTextToolPayload(
+          (await client.callTool({
+            name: 'terminal_read',
+            arguments: { sessionId },
+          })) as { content: Array<{ type: string; text?: string }> },
+        );
+        updatedText = String(readData.text ?? '');
+        if (
+          updatedText.includes('BTN_B@10,6') &&
+          updatedText.includes('SCROLL_COUNT: 2') &&
+          updatedText.includes('LAST_KEY: SHIFT_TAB')
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(updatedText).toContain('BTN_B@10,6');
+      expect(updatedText).toContain('SCROLL_COUNT: 2');
+      expect(updatedText).toContain('LAST_KEY: SHIFT_TAB');
+
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'shortcut', shortcut: 'Ctrl+C' },
+      });
 
       await client.callTool({
         name: 'terminal_close',
-        arguments: { sessionId: created.sessionId },
+        arguments: { sessionId },
       });
     } finally {
       await client.close();

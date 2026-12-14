@@ -15,6 +15,59 @@ export interface CaptureScreenshotOptions {
   saveToFile?: boolean;
 }
 
+export interface TerminalGridMetrics {
+  cols: number;
+  rows: number;
+  cellWidth: number;
+  cellHeight: number;
+  offsetX: number;
+  offsetY: number;
+  screenWidth: number;
+  screenHeight: number;
+  deviceScaleFactor: number;
+}
+
+export interface RawRendererMetrics {
+  cols: number;
+  rows: number;
+  targetWidth: number;
+  targetHeight: number;
+  screenOffsetX: number;
+  screenOffsetY: number;
+  screenWidth: number;
+  screenHeight: number;
+  cellWidth: number;
+  cellHeight: number;
+  deviceScaleFactor: number;
+}
+
+export interface RendererBridgeApi {
+  ready: boolean;
+  syncAndWait: (opts: {
+    cols: number;
+    rows: number;
+    expectedSeq: number;
+    timeoutMs: number;
+  }) => Promise<void>;
+  getMetrics: () => RawRendererMetrics;
+  scrollViewport: (
+    direction: 'up' | 'down',
+    lines: number,
+  ) => Promise<{ viewportY: number; baseY: number; length: number; atBottom: boolean }>;
+  handleNonTrackingMouse: (options: {
+    action: string;
+    col: number;
+    row: number;
+    toCol?: number;
+    toRow?: number;
+  }) => Promise<{
+    selectedText: string;
+    lineText: string;
+    viewportY: number;
+    baseY: number;
+  }>;
+}
+
 export interface ScreenshotCaptureResult {
   sessionId: string;
   buffer: Buffer;
@@ -22,6 +75,9 @@ export interface ScreenshotCaptureResult {
   mimeType: 'image/png';
   width: number;
   height: number;
+  cols: number;
+  rows: number;
+  grid?: TerminalGridMetrics;
   timestamp: string;
   filePath?: string;
 }
@@ -122,81 +178,120 @@ export class ScreenshotManager extends EventEmitter {
   }
 
   /**
+   * Resolves PNG screenshot pixel coordinates (relative to #terminal-capture-target)
+   * into 1-based terminal cell coordinates (col, row) and screen-relative pixel coords.
+   */
+  async resolvePixelToCell(
+    sessionId: string,
+    x: number,
+    y: number,
+  ): Promise<{ col: number; row: number; screenPixelX: number; screenPixelY: number }> {
+    const { entry } = await this.ensureSyncedRenderer(sessionId);
+    const metrics = await entry.page.evaluate(() => {
+      const bridge = (window as unknown as { __TERMINAL_BRIDGE_RENDERER__?: RendererBridgeApi })
+        .__TERMINAL_BRIDGE_RENDERER__;
+      if (!bridge?.ready) throw new Error('xterm.js renderer bridge is not ready.');
+      return bridge.getMetrics();
+    });
+
+    const dpr = metrics.deviceScaleFactor || this.config.screenshot.deviceScaleFactor || 1;
+    const cssX = x / dpr;
+    const cssY = y / dpr;
+    const relX = cssX - metrics.screenOffsetX;
+    const relY = cssY - metrics.screenOffsetY;
+    const col = Math.max(1, Math.min(metrics.cols, Math.floor(relX / metrics.cellWidth) + 1));
+    const row = Math.max(1, Math.min(metrics.rows, Math.floor(relY / metrics.cellHeight) + 1));
+
+    return {
+      col,
+      row,
+      screenPixelX: Math.max(1, Math.round(relX)),
+      screenPixelY: Math.max(1, Math.round(relY)),
+    };
+  }
+
+  /**
+   * Performs visual scrollback or xterm.js selection when PTY mouse tracking is inactive.
+   * Returns null if no renderer is connected and autoLaunch is disabled.
+   */
+  async performNonTrackingMouse(
+    sessionId: string,
+    options: {
+      action: string;
+      col: number;
+      row: number;
+      toCol?: number;
+      toRow?: number;
+      scrollDirection?: 'up' | 'down' | 'left' | 'right';
+      scrollAmount?: number;
+    },
+  ): Promise<{
+    selectedText?: string;
+    lineText?: string;
+    viewportY: number;
+    baseY: number;
+    atBottom?: boolean;
+  } | null> {
+    const existing = this.pages.get(sessionId);
+    const hasConnectedPage = Boolean(existing && existing.connected && !existing.page.isClosed());
+    if (!hasConnectedPage && !this.config.screenshot.autoLaunch) {
+      return null;
+    }
+
+    const { entry } = await this.ensureSyncedRenderer(sessionId);
+
+    if (options.action === 'scroll') {
+      const dir: 'up' | 'down' = options.scrollDirection === 'down' ? 'down' : 'up';
+      const lines = Math.max(1, Math.min(50, Math.trunc(options.scrollAmount ?? 3)));
+      return entry.page.evaluate(
+        async ({ direction, count }) => {
+          const bridge = (window as unknown as { __TERMINAL_BRIDGE_RENDERER__?: RendererBridgeApi })
+            .__TERMINAL_BRIDGE_RENDERER__;
+          if (!bridge?.ready) throw new Error('xterm.js renderer bridge is not ready.');
+          return bridge.scrollViewport(direction, count);
+        },
+        { direction: dir, count: lines },
+      );
+    }
+
+    return entry.page.evaluate(
+      async (opts) => {
+        const bridge = (window as unknown as { __TERMINAL_BRIDGE_RENDERER__?: RendererBridgeApi })
+          .__TERMINAL_BRIDGE_RENDERER__;
+        if (!bridge?.ready) throw new Error('xterm.js renderer bridge is not ready.');
+        return bridge.handleNonTrackingMouse(opts);
+      },
+      {
+        action: options.action,
+        col: options.col,
+        row: options.row,
+        toCol: options.toCol,
+        toRow: options.toRow,
+      },
+    );
+  }
+
+  /**
    * Captures a PNG screenshot of the rendered xterm.js terminal for the specified session.
    */
   async captureScreenshot(
     sessionId: string,
     options: CaptureScreenshotOptions = {},
   ): Promise<ScreenshotCaptureResult> {
-    const session = this.terminalManager.getSession(sessionId);
-    if (session.status === 'closed') {
-      throw new TerminalBridgeError(
-        'SESSION_CLOSED',
-        `Session "${sessionId}" is closed and cannot be screenshotted.`,
-        410,
-      );
-    }
-
-    if (!this.serverBaseUrl) {
-      throw new TerminalBridgeError(
-        'RENDERER_NOT_CONNECTED',
-        'Web terminal server URL is not initialized; no browser renderer can connect.',
-        503,
-      );
-    }
-
-    const existing = this.pages.get(sessionId);
-    const hasConnectedPage = Boolean(existing && existing.connected && !existing.page.isClosed());
-
-    if (!hasConnectedPage && !this.config.screenshot.autoLaunch) {
-      throw new TerminalBridgeError(
-        'RENDERER_NOT_CONNECTED',
-        `No browser renderer is connected for session "${sessionId}". Attach a renderer or enable SCREENSHOT_AUTO_LAUNCH.`,
-        503,
-        { sessionId },
-      );
-    }
-
-    // Wait briefly if PTY output is actively streaming so fast TUI frames finish drawing.
-    await this.waitForPtySettle(sessionId);
-
-    const entry = await this.ensureSessionPage(sessionId, {
+    const { entry, summary } = await this.ensureSyncedRenderer(sessionId, {
       width: options.width,
       height: options.height,
     });
 
-    const targetSeq = session.read().seq;
-    const summary = session.getSummary();
-
     try {
-      // Ensure renderer dimensions and output sequence match the live PTY session before capture.
-      await entry.page.evaluate(
-        async ({ cols, rows, expectedSeq }) => {
-          const bridge = (
-            window as unknown as {
-              __TERMINAL_BRIDGE_RENDERER__?: {
-                ready: boolean;
-                syncAndWait: (opts: {
-                  cols: number;
-                  rows: number;
-                  expectedSeq: number;
-                  timeoutMs: number;
-                }) => Promise<void>;
-              };
-            }
-          ).__TERMINAL_BRIDGE_RENDERER__;
-          if (!bridge || !bridge.ready) {
-            throw new Error('xterm.js renderer bridge is not ready.');
-          }
-          await bridge.syncAndWait({
-            cols,
-            rows,
-            expectedSeq,
-            timeoutMs: 3000,
-          });
-        },
-        { cols: summary.cols, rows: summary.rows, expectedSeq: targetSeq },
-      );
+      const rawMetrics = await entry.page.evaluate(() => {
+        const bridge = (window as unknown as { __TERMINAL_BRIDGE_RENDERER__?: RendererBridgeApi })
+          .__TERMINAL_BRIDGE_RENDERER__;
+        if (!bridge?.ready) {
+          throw new Error('xterm.js renderer bridge is not ready.');
+        }
+        return bridge.getMetrics();
+      });
 
       // Expand viewport if the rendered terminal exceeds the configured viewport dimensions.
       const containerLocator = entry.page.locator('#terminal-capture-target');
@@ -231,6 +326,19 @@ export class ScreenshotManager extends EventEmitter {
       const timestamp = new Date().toISOString();
       const base64 = buffer.toString('base64');
 
+      const dpr = rawMetrics.deviceScaleFactor || this.config.screenshot.deviceScaleFactor || 1;
+      const grid: TerminalGridMetrics = {
+        cols: rawMetrics.cols,
+        rows: rawMetrics.rows,
+        cellWidth: Number((rawMetrics.cellWidth * dpr).toFixed(2)),
+        cellHeight: Number((rawMetrics.cellHeight * dpr).toFixed(2)),
+        offsetX: Math.round(rawMetrics.screenOffsetX * dpr),
+        offsetY: Math.round(rawMetrics.screenOffsetY * dpr),
+        screenWidth: Math.round(rawMetrics.screenWidth * dpr),
+        screenHeight: Math.round(rawMetrics.screenHeight * dpr),
+        deviceScaleFactor: dpr,
+      };
+
       let filePath: string | undefined;
       if (options.saveToFile !== false) {
         filePath = await this.saveScreenshotFile(sessionId, buffer);
@@ -252,6 +360,9 @@ export class ScreenshotManager extends EventEmitter {
         mimeType: 'image/png',
         width,
         height,
+        cols: summary.cols,
+        rows: summary.rows,
+        grid,
         timestamp,
         filePath,
       };
@@ -278,6 +389,66 @@ export class ScreenshotManager extends EventEmitter {
         { sessionId },
       );
     }
+  }
+
+  private async ensureSyncedRenderer(
+    sessionId: string,
+    viewportOverride?: { width?: number; height?: number },
+  ) {
+    const session = this.terminalManager.getSession(sessionId);
+    if (session.status === 'closed') {
+      throw new TerminalBridgeError(
+        'SESSION_CLOSED',
+        `Session "${sessionId}" is closed and cannot be rendered.`,
+        410,
+      );
+    }
+
+    if (!this.serverBaseUrl) {
+      throw new TerminalBridgeError(
+        'RENDERER_NOT_CONNECTED',
+        'Web terminal server URL is not initialized; no browser renderer can connect.',
+        503,
+      );
+    }
+
+    const existing = this.pages.get(sessionId);
+    const hasConnectedPage = Boolean(existing && existing.connected && !existing.page.isClosed());
+
+    if (!hasConnectedPage && !this.config.screenshot.autoLaunch) {
+      throw new TerminalBridgeError(
+        'RENDERER_NOT_CONNECTED',
+        `No browser renderer is connected for session "${sessionId}". Attach a renderer or enable SCREENSHOT_AUTO_LAUNCH.`,
+        503,
+        { sessionId },
+      );
+    }
+
+    // Wait briefly if PTY output is actively streaming so fast TUI frames finish drawing.
+    await this.waitForPtySettle(sessionId);
+
+    const entry = await this.ensureSessionPage(sessionId, viewportOverride);
+    const targetSeq = session.read().seq;
+    const summary = session.getSummary();
+
+    await entry.page.evaluate(
+      async ({ cols, rows, expectedSeq }) => {
+        const bridge = (window as unknown as { __TERMINAL_BRIDGE_RENDERER__?: RendererBridgeApi })
+          .__TERMINAL_BRIDGE_RENDERER__;
+        if (!bridge || !bridge.ready) {
+          throw new Error('xterm.js renderer bridge is not ready.');
+        }
+        await bridge.syncAndWait({
+          cols,
+          rows,
+          expectedSeq,
+          timeoutMs: 3000,
+        });
+      },
+      { cols: summary.cols, rows: summary.rows, expectedSeq: targetSeq },
+    );
+
+    return { entry, session, summary };
   }
 
   /**

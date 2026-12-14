@@ -32,12 +32,12 @@ terminalbridge-mcp/
 │   ├── routes/                  # /health and authenticated /api/* routes
 │   ├── mcp/
 │   │   ├── stdio.ts             # Standalone STDIO MCP entrypoint (dist/mcp/stdio.js)
-│   │   ├── mcp-server.ts        # McpServer factory registering all 10 MCP tools
+│   │   ├── mcp-server.ts        # McpServer factory registering all 12 MCP tools
 │   │   ├── stdio-transport.ts   # STDIO transport initialization
 │   │   ├── http-transport.ts    # Streamable HTTP MCP transport initialization
 │   │   ├── backend.ts           # In-process & remote HTTP backend adapter
-│   │   └── tools/               # terminal_create, list, write, send_key, read,
-│   │                            # screenshot, resize, clear, status, close
+│   │   └── tools/               # terminal_create, list, write, send_key, keyboard,
+│   │                            # mouse, read, screenshot, resize, clear, status, close
 │   └── utils/                   # Auth middleware, structured errors, Pino stderr/file logger
 ├── frontend/                    # Vite + TypeScript + @xterm/xterm dark dashboard & renderer mode
 ├── tests/                       # Vitest integration tests (PTY, MCP, Playwright screenshots)
@@ -109,7 +109,7 @@ Build the project first (`npm run build`), then point your MCP client to `dist/m
     "terminalbridge": {
       "command": "node",
       "args": [
-        "E:/Personal/Terminal_FeedBack_MCP/dist/mcp/stdio.js"
+        "<path-to-repo>/Terminal-Bridge-MCP/dist/mcp/stdio.js"
       ],
       "env": {
         "DEFAULT_SHELL": "powershell",
@@ -146,12 +146,14 @@ Start the server (`npm start`):
 | `terminal_create` | Spawn a persistent `powershell`, `pwsh`, `cmd`, or `wsl` PTY session (`cwd`, `cols`, `rows`, `env`, `idempotencyKey`). |
 | `terminal_list` | List all terminal sessions with shell, PID, CWD, dimensions, timestamps, and status. |
 | `terminal_write` | Write text or commands to a session; appends Enter only when `appendNewline: true`. |
-| `terminal_send_key` | Send special keys (`ENTER`, `ESCAPE`, `TAB`, `BACKSPACE`, arrows, `HOME`, `END`, `PAGE_UP`, `PAGE_DOWN`, `CTRL_C`, `CTRL_D`, `CTRL_Z`, `CTRL_L`, `CTRL_A`, `CTRL_E`, `DELETE`, `SPACE`) or `rawSequence`. |
+| `terminal_send_key` | Send special keys (`ENTER`, `ESCAPE`, `TAB`, `SHIFT_TAB`, `BACKSPACE`, `INSERT`, arrows, `HOME`, `END`, `PAGE_UP`, `PAGE_DOWN`, `F1`-`F12`, `CTRL_C`, `CTRL_D`, `CTRL_Z`, `CTRL_L`, `CTRL_A`, `CTRL_E`, `DELETE`, `SPACE`, optional `modifiers`) or `rawSequence`. |
+| `terminal_keyboard` | Virtual terminal-scoped keyboard controller: `press` any key/char with `ctrl`/`alt`/`shift` modifiers, run `shortcut` combos (`"Ctrl+C"`, `"Alt+Enter"`, `"Shift+Tab"`), `type` text with optional cadence/Enter/bracketed-paste, or execute multi-step `sequence` macros. |
+| `terminal_mouse` | Virtual terminal-scoped mouse controller (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `down`, `up`, `move`, `drag`, `scroll`) using 1-based `(col, row)` or screenshot pixel `(x, y)` coordinates. Sends VT mouse sequences (SGR/X10/UTF8/URXVT) to mouse-aware TUIs, or scrolls/selects in `xterm.js` when mouse tracking is inactive. |
 | `terminal_read` | Read recent bounded terminal output (`lines`, `since` cursor, `includeAnsi`). |
-| `terminal_screenshot` | Capture a live PNG screenshot of the browser-rendered `xterm.js` terminal via Playwright and return it as MCP `image/png` content. |
+| `terminal_screenshot` | Capture a live PNG screenshot of the browser-rendered `xterm.js` terminal via Playwright and return it as MCP `image/png` content with cell `grid` coordinates. |
 | `terminal_resize` | Resize both the backend PTY and all connected `xterm.js` renderers. |
 | `terminal_clear` | Clear the terminal display and ConPTY internal buffer. |
-| `terminal_status` | Inspect process status, PID, shell, dimensions, last activity, exit code, and browser/Playwright renderer status. |
+| `terminal_status` | Inspect process status, PID, shell, dimensions, tracked VT modes (`mouseTracking`, `mouseEncoding`, `alternateScreen`, `applicationCursorKeys`), last activity, exit code, and browser/Playwright renderer status. |
 | `terminal_close` | Terminate a session's PTY process and clean up buffers and Playwright pages. |
 
 ---
