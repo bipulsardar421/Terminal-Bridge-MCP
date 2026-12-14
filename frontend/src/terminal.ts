@@ -171,8 +171,14 @@ export class TerminalView {
 
   fit(): { cols: number; rows: number } | null {
     const proposed = this.fitAddon.proposeDimensions();
-    if (!proposed) return null;
-    this.fitAddon.fit();
+    if (!proposed || Number.isNaN(proposed.cols) || Number.isNaN(proposed.rows)) {
+      return null;
+    }
+    const cols = Math.max(20, Math.min(400, Math.floor(proposed.cols)));
+    const rows = Math.max(5, Math.min(150, Math.floor(proposed.rows)));
+    if (this.terminal.cols !== cols || this.terminal.rows !== rows) {
+      this.terminal.resize(cols, rows);
+    }
     return { cols: this.terminal.cols, rows: this.terminal.rows };
   }
 

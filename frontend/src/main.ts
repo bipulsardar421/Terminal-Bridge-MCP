@@ -224,11 +224,63 @@ async function startDashboardMode(): Promise<void> {
     screenshots: new Map<string, ScreenshotPreview>(),
     capturing: false,
     settingsOpen: false,
+    autoFit: true,
+    maximized: false,
+    sidebarHidden: false,
+    previewHidden: false,
     errorBanner: null as string | null,
   };
 
   let terminalView: TerminalView | null = null;
   let mountedSessionId: string | null = null;
+  let fitTimer: number | null = null;
+
+  const applyWorkspaceLayout = () => {
+    const grid = document.getElementById('workspace-grid');
+    if (!grid) return;
+    grid.classList.toggle('maximized', state.maximized);
+    grid.classList.toggle('hide-sidebar', state.sidebarHidden);
+    grid.classList.toggle('hide-preview', state.previewHidden);
+
+    const stage = document.getElementById('terminal-stage');
+    if (stage) {
+      stage.classList.toggle('manual-overflow', !state.autoFit);
+    }
+
+    const btnSidebar = document.getElementById('btn-toggle-sidebar');
+    if (btnSidebar) btnSidebar.textContent = state.sidebarHidden ? 'Show Sessions' : 'Hide Sessions';
+    const btnPreview = document.getElementById('btn-toggle-preview');
+    if (btnPreview) btnPreview.textContent = state.previewHidden ? 'Show Preview' : 'Hide Preview';
+  };
+
+  const fitActiveTerminal = () => {
+    if (!state.autoFit || !terminalView || !mountedSessionId) return;
+    const session = state.sessions.get(mountedSessionId);
+    if (!session || session.status !== 'running') return;
+    const mountEl = document.getElementById('terminal-mount');
+    if (!mountEl || mountEl.clientWidth < 80 || mountEl.clientHeight < 40) return;
+
+    const fitted = terminalView.fit();
+    if (fitted) {
+      session.cols = fitted.cols;
+      session.rows = fitted.rows;
+      const colsInput = document.getElementById('resize-cols') as HTMLInputElement | null;
+      const rowsInput = document.getElementById('resize-rows') as HTMLInputElement | null;
+      if (colsInput) colsInput.value = String(fitted.cols);
+      if (rowsInput) rowsInput.value = String(fitted.rows);
+    }
+  };
+
+  const scheduleFit = (delayMs = 30) => {
+    if (!state.autoFit) return;
+    if (fitTimer !== null) {
+      window.clearTimeout(fitTimer);
+    }
+    fitTimer = window.setTimeout(() => {
+      fitTimer = null;
+      requestAnimationFrame(() => fitActiveTerminal());
+    }, delayMs);
+  };
 
   const renderAppShell = () => {
     root.innerHTML = `
@@ -242,11 +294,13 @@ async function startDashboardMode(): Promise<void> {
             <span class="status-pill" id="pill-server"><span class="dot"></span><span>Connecting...</span></span>
             <span class="status-pill" id="pill-mcp"><span class="dot"></span><span>MCP: 0 clients</span></span>
             <span class="status-pill" id="pill-renderer"><span class="dot"></span><span>Playwright: idle</span></span>
+            <button id="btn-toggle-sidebar" type="button">Hide Sessions</button>
+            <button id="btn-toggle-preview" type="button">Hide Preview</button>
             <button id="btn-settings" type="button">Settings</button>
           </div>
         </header>
 
-        <div class="workspace-grid">
+        <div class="workspace-grid" id="workspace-grid">
           <aside class="sidebar">
             <div class="panel-section">
               <h3 class="panel-title">New Terminal Session</h3>
@@ -296,9 +350,33 @@ async function startDashboardMode(): Promise<void> {
       renderSettingsModal();
     });
 
+    document.getElementById('btn-toggle-sidebar')!.addEventListener('click', () => {
+      state.maximized = false;
+      state.sidebarHidden = !state.sidebarHidden;
+      applyWorkspaceLayout();
+      scheduleFit(20);
+    });
+
+    document.getElementById('btn-toggle-preview')!.addEventListener('click', () => {
+      state.maximized = false;
+      state.previewHidden = !state.previewHidden;
+      applyWorkspaceLayout();
+      scheduleFit(20);
+    });
+
     document.getElementById('btn-capture-side')!.addEventListener('click', () => {
       void triggerCapture();
     });
+
+    const stageEl = document.getElementById('terminal-stage')!;
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => scheduleFit(40));
+      ro.observe(stageEl);
+    }
+    window.addEventListener('resize', () => scheduleFit(40));
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(() => scheduleFit(40));
+    }
 
     document.getElementById('create-session-form')!.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -440,6 +518,9 @@ async function startDashboardMode(): Promise<void> {
         <input id="resize-rows" class="dim-input" type="number" min="5" max="150" value="${session.rows}" title="Rows" />
         <button id="btn-resize-apply" type="button">Resize</button>
         <button id="btn-fit" type="button">Fit</button>
+        <button id="btn-maximize" type="button" title="Maximize terminal pane">${
+          state.maximized ? 'Restore' : 'Maximize'
+        }</button>
         <button id="btn-ctrl-c" type="button" title="Send Ctrl+C">Ctrl+C</button>
         <button id="btn-clear" type="button">Clear</button>
         <button id="btn-screenshot" class="primary" type="button" ${
@@ -459,19 +540,26 @@ async function startDashboardMode(): Promise<void> {
         10,
       );
       if (cols >= 20 && rows >= 5) {
+        state.autoFit = false;
+        applyWorkspaceLayout();
         socket.emit('terminal:resize', { sessionId: session.sessionId, cols, rows });
       }
     });
 
     document.getElementById('btn-fit')!.addEventListener('click', () => {
-      const fitted = terminalView?.fit();
-      if (fitted) {
-        socket.emit('terminal:resize', {
-          sessionId: session.sessionId,
-          cols: fitted.cols,
-          rows: fitted.rows,
-        });
+      state.autoFit = true;
+      applyWorkspaceLayout();
+      fitActiveTerminal();
+    });
+
+    document.getElementById('btn-maximize')!.addEventListener('click', () => {
+      state.maximized = !state.maximized;
+      if (state.maximized) {
+        state.autoFit = true;
       }
+      applyWorkspaceLayout();
+      renderToolbarAndBanners();
+      scheduleFit(20);
     });
 
     document.getElementById('btn-ctrl-c')!.addEventListener('click', () => {
@@ -745,11 +833,13 @@ async function startDashboardMode(): Promise<void> {
       }
       state.sessions.set(sessionId, res.session);
       state.pendingApprovals.set(sessionId, res.pendingApprovals ?? []);
-      void terminalView?.resetAndReplay(
-        res.replayEvents ?? [],
-        res.session.cols,
-        res.session.rows,
-      );
+      void terminalView
+        ?.resetAndReplay(res.replayEvents ?? [], res.session.cols, res.session.rows)
+        .then(() => {
+          if (state.autoFit) {
+            scheduleFit(0);
+          }
+        });
       terminalView?.focus();
       renderToolbarAndBanners();
     });
@@ -793,6 +883,12 @@ async function startDashboardMode(): Promise<void> {
     state.capturing = true;
     renderToolbarAndBanners();
     try {
+      if (state.maximized) {
+        state.maximized = false;
+        state.previewHidden = false;
+        applyWorkspaceLayout();
+        scheduleFit(20);
+      }
       const result = await apiRequest<{
         sessionId: string;
         dataUrl: string;

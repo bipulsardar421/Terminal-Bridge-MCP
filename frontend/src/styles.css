@@ -175,9 +175,35 @@ select:focus {
 
 .workspace-grid {
   display: grid;
-  grid-template-columns: 260px 1fr 340px;
+  grid-template-columns: 230px 1fr 300px;
   min-height: 0;
   height: 100%;
+}
+
+.workspace-grid.hide-sidebar {
+  grid-template-columns: 1fr 300px;
+}
+
+.workspace-grid.hide-sidebar .sidebar {
+  display: none;
+}
+
+.workspace-grid.hide-preview {
+  grid-template-columns: 230px 1fr;
+}
+
+.workspace-grid.hide-preview .screenshot-panel {
+  display: none;
+}
+
+.workspace-grid.maximized,
+.workspace-grid.hide-sidebar.hide-preview {
+  grid-template-columns: 1fr;
+}
+
+.workspace-grid.maximized .sidebar,
+.workspace-grid.maximized .screenshot-panel {
+  display: none;
 }
 
 .sidebar {
@@ -376,18 +402,33 @@ select:focus {
 .terminal-stage {
   flex: 1;
   min-height: 0;
-  padding: 8px;
+  min-width: 0;
+  padding: 6px 8px;
   background: var(--bg-terminal);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.terminal-stage.manual-overflow {
   overflow: auto;
 }
 
 #terminal-mount {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   width: 100%;
   height: 100%;
+}
+
+#terminal-mount .xterm {
+  width: 100%;
+  height: 100%;
+}
+
+#terminal-mount .xterm-viewport {
+  background-color: var(--bg-terminal) !important;
 }
 
 .empty-state {
@@ -531,8 +572,12 @@ body.renderer-mode {
 }
 
 @media (max-width: 1100px) {
-  .workspace-grid {
+  .workspace-grid,
+  .workspace-grid.hide-preview {
     grid-template-columns: 220px 1fr;
+  }
+  .workspace-grid.hide-sidebar {
+    grid-template-columns: 1fr;
   }
   .screenshot-panel {
     display: none;
@@ -540,7 +585,9 @@ body.renderer-mode {
 }
 
 @media (max-width: 760px) {
-  .workspace-grid {
+  .workspace-grid,
+  .workspace-grid.hide-sidebar,
+  .workspace-grid.hide-preview {
     grid-template-columns: 1fr;
   }
   .sidebar {

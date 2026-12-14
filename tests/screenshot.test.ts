@@ -297,9 +297,28 @@ describe('Playwright xterm.js Screenshots, Browser Reconnect & Interactive TUI',
       await page.selectOption('#select-shell', 'cmd');
       await page.click('#btn-create-session');
 
-      // Wait for xterm.js to mount in the active tab
+      // Wait for xterm.js to mount in the active tab and auto-fit to fill the terminal stage
       await page.waitForSelector('#terminal-mount .xterm', { timeout: 10_000 });
       await page.waitForSelector('.tab-item.active', { timeout: 10_000 });
+      await page.waitForTimeout(200);
+
+      const sessions = app.terminalManager.listSessions();
+      expect(sessions.length).toBeGreaterThanOrEqual(1);
+      const activeId = sessions[sessions.length - 1].sessionId;
+      const initialDims = app.terminalManager.getSession(activeId).getSummary();
+
+      const stageBox = await page.locator('#terminal-stage').boundingBox();
+      const screenBox = await page.locator('#terminal-mount .xterm-screen').boundingBox();
+      expect(stageBox).toBeTruthy();
+      expect(screenBox).toBeTruthy();
+      expect(screenBox!.width).toBeGreaterThan(stageBox!.width * 0.85);
+      expect(screenBox!.height).toBeGreaterThan(stageBox!.height * 0.85);
+
+      // Maximize terminal pane and confirm xterm auto-expands to fill the full browser width
+      await page.click('#btn-maximize');
+      await page.waitForTimeout(200);
+      const maxCols = app.terminalManager.getSession(activeId).cols;
+      expect(maxCols).toBeGreaterThan(initialDims.cols);
 
       // Type into the live browser xterm.js terminal and press Enter
       await page.click('#terminal-mount .xterm');
@@ -307,10 +326,6 @@ describe('Playwright xterm.js Screenshots, Browser Reconnect & Interactive TUI',
       await page.keyboard.press('Enter');
 
       // Confirm the backend session received the exact browser input
-      const sessions = app.terminalManager.listSessions();
-      expect(sessions.length).toBeGreaterThanOrEqual(1);
-      const activeId = sessions[sessions.length - 1].sessionId;
-
       const deadline = Date.now() + 8000;
       let foundText = false;
       while (Date.now() < deadline) {
