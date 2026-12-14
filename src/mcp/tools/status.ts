@@ -40,6 +40,7 @@ export function registerStatusTool(server: McpServer, backend: TerminalBridgeBac
                   playwrightRendererConnected: info.playwrightRendererConnected,
                   outputSeq: info.outputSeq,
                   pendingApprovalCount: info.pendingApprovalCount,
+                  modes: info.modes,
                 },
                 null,
                 2,

@@ -7,7 +7,14 @@ import {
   type AppConfig,
 } from '../config/index.js';
 import type { ScreenshotManager } from '../screenshot/screenshot-manager.js';
-import { TerminalKeySchema } from '../terminal/key-mapper.js';
+import { KeyModifierSchema, TerminalKeySchema } from '../terminal/key-mapper.js';
+import { dispatchTerminalMouse } from '../terminal/mouse-controller.js';
+import {
+  MouseActionSchema,
+  MouseButtonSchema,
+  MouseModifierSchema,
+  MouseScrollDirectionSchema,
+} from '../terminal/mouse-mapper.js';
 import { probeAvailableShells } from '../terminal/shell-resolver.js';
 import type { TerminalManager } from '../terminal/terminal-manager.js';
 import { TerminalBridgeError, normalizeError } from '../utils/errors.js';
@@ -28,8 +35,55 @@ const WriteBodySchema = z.object({
 
 const SendKeyBodySchema = z.object({
   key: TerminalKeySchema.optional(),
+  modifiers: z.array(KeyModifierSchema).optional(),
   rawSequence: z.string().optional(),
   repeat: z.number().int().min(1).max(100).optional(),
+  respectApplicationCursor: z.boolean().optional(),
+});
+
+const KeyboardSequenceStepSchema = z.object({
+  type: z.enum(['key', 'shortcut', 'text', 'wait']),
+  key: z.string().min(1).optional(),
+  modifiers: z.array(KeyModifierSchema).optional(),
+  shortcut: z.string().min(1).optional(),
+  text: z.string().optional(),
+  rawSequence: z.string().min(1).optional(),
+  repeat: z.number().int().min(1).max(100).optional(),
+  delayMs: z.number().int().min(0).max(1000).optional(),
+  ms: z.number().int().min(0).max(5000).optional(),
+  pressEnter: z.boolean().optional(),
+});
+
+const KeyboardBodySchema = z.object({
+  action: z.enum(['press', 'type', 'shortcut', 'sequence']),
+  key: z.string().min(1).optional(),
+  modifiers: z.array(KeyModifierSchema).optional(),
+  shortcut: z.string().min(1).optional(),
+  text: z.string().optional(),
+  rawSequence: z.string().min(1).optional(),
+  repeat: z.number().int().min(1).max(100).optional(),
+  delayMs: z.number().int().min(0).max(1000).optional(),
+  pressEnter: z.boolean().optional(),
+  bracketedPaste: z.boolean().optional(),
+  respectApplicationCursor: z.boolean().optional(),
+  steps: z.array(KeyboardSequenceStepSchema).min(1).max(50).optional(),
+});
+
+const MouseBodySchema = z.object({
+  action: MouseActionSchema,
+  col: z.number().int().min(1).max(400).optional(),
+  row: z.number().int().min(1).max(150).optional(),
+  x: z.number().min(0).max(4000).optional(),
+  y: z.number().min(0).max(4000).optional(),
+  toCol: z.number().int().min(1).max(400).optional(),
+  toRow: z.number().int().min(1).max(150).optional(),
+  toX: z.number().min(0).max(4000).optional(),
+  toY: z.number().min(0).max(4000).optional(),
+  button: MouseButtonSchema.optional(),
+  modifiers: z.array(MouseModifierSchema).optional(),
+  scrollDirection: MouseScrollDirectionSchema.optional(),
+  scrollAmount: z.number().int().min(1).max(50).optional(),
+  forcePtyMouse: z.boolean().optional(),
 });
 
 const ResizeBodySchema = z.object({
@@ -59,6 +113,15 @@ export interface ApiDependencies {
   terminalManager: TerminalManager;
   screenshotManager: ScreenshotManager;
   getMcpConnectionCount: () => number;
+}
+
+function sendApiError(res: { status: (code: number) => { json: (body: unknown) => void } }, err: unknown): void {
+  const normalized = normalizeError(
+    err instanceof z.ZodError
+      ? new TerminalBridgeError('INVALID_INPUT', err.issues.map((i) => i.message).join('; '), 400)
+      : err,
+  );
+  res.status(normalized.statusCode).json(normalized.toJSON());
 }
 
 /**
@@ -113,12 +176,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
       res.json({ ok: true, settings: getPublicSettings(deps.config) });
     } catch (err) {
-      const normalized = normalizeError(
-        err instanceof z.ZodError
-          ? new TerminalBridgeError('INVALID_INPUT', err.issues.map((i) => i.message).join('; '), 400)
-          : err,
-      );
-      res.status(normalized.statusCode).json(normalized.toJSON());
+      sendApiError(res, err);
     }
   });
 
@@ -132,12 +190,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const session = deps.terminalManager.createSession(parsed);
       res.status(201).json({ session: session.getSummary() });
     } catch (err) {
-      const normalized = normalizeError(
-        err instanceof z.ZodError
-          ? new TerminalBridgeError('INVALID_INPUT', err.issues.map((i) => i.message).join('; '), 400)
-          : err,
-      );
-      res.status(normalized.statusCode).json(normalized.toJSON());
+      sendApiError(res, err);
     }
   });
 
@@ -175,6 +228,32 @@ export function createApiRouter(deps: ApiDependencies): Router {
     } catch (err) {
       const normalized = normalizeError(err);
       res.status(normalized.statusCode).json(normalized.toJSON());
+    }
+  });
+
+  router.post('/api/sessions/:sessionId/keyboard', async (req, res) => {
+    try {
+      const parsed = KeyboardBodySchema.parse(req.body ?? {});
+      const session = deps.terminalManager.getSession(req.params.sessionId);
+      const result = await session.sendKeyboard(parsed);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post('/api/sessions/:sessionId/mouse', async (req, res) => {
+    try {
+      const parsed = MouseBodySchema.parse(req.body ?? {});
+      const result = await dispatchTerminalMouse(
+        deps.terminalManager,
+        deps.screenshotManager,
+        req.params.sessionId,
+        parsed,
+      );
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendApiError(res, err);
     }
   });
 
@@ -224,6 +303,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
         dataUrl: `data:image/png;base64,${capture.base64}`,
         width: capture.width,
         height: capture.height,
+        cols: capture.cols,
+        rows: capture.rows,
+        grid: capture.grid,
         timestamp: capture.timestamp,
         filePath: capture.filePath,
       });

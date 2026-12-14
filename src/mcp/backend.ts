@@ -3,11 +3,21 @@ import type {
   CaptureScreenshotOptions,
   ScreenshotCaptureResult,
   ScreenshotManager,
+  TerminalGridMetrics,
 } from '../screenshot/screenshot-manager.js';
-import type { TerminalKey } from '../terminal/key-mapper.js';
+import type { KeyModifier, TerminalKey } from '../terminal/key-mapper.js';
+import {
+  dispatchTerminalMouse,
+  type TerminalMouseParams,
+  type TerminalMouseResult,
+} from '../terminal/mouse-controller.js';
 import type { TerminalReadOptions, TerminalReadResult } from '../terminal/terminal-buffer.js';
 import type { TerminalManager } from '../terminal/terminal-manager.js';
-import type { TerminalSessionSummary } from '../terminal/terminal-session.js';
+import type {
+  KeyboardInputOptions,
+  KeyboardInputResult,
+  TerminalSessionSummary,
+} from '../terminal/terminal-session.js';
 import { TerminalBridgeError } from '../utils/errors.js';
 
 export interface CreateTerminalParams {
@@ -32,8 +42,16 @@ export interface TerminalBridgeBackend {
   ): Promise<{ bytesWritten: number; outputSeq: number }>;
   sendKey(
     sessionId: string,
-    options: { key?: TerminalKey; rawSequence?: string; repeat?: number },
+    options: {
+      key?: TerminalKey | string;
+      modifiers?: KeyModifier[];
+      rawSequence?: string;
+      repeat?: number;
+      respectApplicationCursor?: boolean;
+    },
   ): Promise<{ sequenceSent: string; outputSeq: number }>;
+  keyboard(sessionId: string, options: KeyboardInputOptions): Promise<KeyboardInputResult>;
+  mouse(sessionId: string, options: TerminalMouseParams): Promise<TerminalMouseResult>;
   read(sessionId: string, options?: TerminalReadOptions): Promise<TerminalReadResult>;
   screenshot(
     sessionId: string | undefined,
@@ -74,10 +92,25 @@ export class LocalTerminalBridgeBackend implements TerminalBridgeBackend {
 
   async sendKey(
     sessionId: string,
-    options: { key?: TerminalKey; rawSequence?: string; repeat?: number },
+    options: {
+      key?: TerminalKey | string;
+      modifiers?: KeyModifier[];
+      rawSequence?: string;
+      repeat?: number;
+      respectApplicationCursor?: boolean;
+    },
   ): Promise<{ sequenceSent: string; outputSeq: number }> {
     const session = this.terminalManager.getSession(sessionId);
     return session.sendKey(options);
+  }
+
+  async keyboard(sessionId: string, options: KeyboardInputOptions): Promise<KeyboardInputResult> {
+    const session = this.terminalManager.getSession(sessionId);
+    return session.sendKeyboard(options);
+  }
+
+  async mouse(sessionId: string, options: TerminalMouseParams): Promise<TerminalMouseResult> {
+    return dispatchTerminalMouse(this.terminalManager, this.screenshotManager, sessionId, options);
   }
 
   async read(sessionId: string, options?: TerminalReadOptions): Promise<TerminalReadResult> {
@@ -178,9 +211,29 @@ export class RemoteHttpBridgeBackend implements TerminalBridgeBackend {
 
   async sendKey(
     sessionId: string,
-    options: { key?: TerminalKey; rawSequence?: string; repeat?: number },
+    options: {
+      key?: TerminalKey | string;
+      modifiers?: KeyModifier[];
+      rawSequence?: string;
+      repeat?: number;
+      respectApplicationCursor?: boolean;
+    },
   ): Promise<{ sequenceSent: string; outputSeq: number }> {
     return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/key`, {
+      method: 'POST',
+      body: JSON.stringify(options),
+    });
+  }
+
+  async keyboard(sessionId: string, options: KeyboardInputOptions): Promise<KeyboardInputResult> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/keyboard`, {
+      method: 'POST',
+      body: JSON.stringify(options),
+    });
+  }
+
+  async mouse(sessionId: string, options: TerminalMouseParams): Promise<TerminalMouseResult> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/mouse`, {
       method: 'POST',
       body: JSON.stringify(options),
     });
@@ -221,6 +274,9 @@ export class RemoteHttpBridgeBackend implements TerminalBridgeBackend {
       base64: string;
       width: number;
       height: number;
+      cols: number;
+      rows: number;
+      grid?: TerminalGridMetrics;
       timestamp: string;
       filePath?: string;
     }>(`/api/sessions/${encodeURIComponent(targetId)}/screenshot`, {
@@ -235,6 +291,9 @@ export class RemoteHttpBridgeBackend implements TerminalBridgeBackend {
       mimeType: res.mimeType,
       width: res.width,
       height: res.height,
+      cols: res.cols,
+      rows: res.rows,
+      grid: res.grid,
       timestamp: res.timestamp,
       filePath: res.filePath,
     };

@@ -52,6 +52,7 @@ export interface AppConfig {
   defaultCwd: string;
   defaultCols: number;
   defaultRows: number;
+  useConptyDll: boolean;
   maxSessions: number;
   maxBufferLines: number;
   maxBufferBytes: number;
@@ -167,6 +168,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     defaultCwd: overrides.defaultCwd ?? resolveDefaultCwd(process.env.DEFAULT_CWD),
     defaultCols: overrides.defaultCols ?? parseIntClamped(process.env.DEFAULT_COLS, 120, 20, 400),
     defaultRows: overrides.defaultRows ?? parseIntClamped(process.env.DEFAULT_ROWS, 36, 5, 150),
+    useConptyDll: overrides.useConptyDll ?? parseBool(process.env.USE_CONPTY_DLL, true),
     maxSessions: overrides.maxSessions ?? parseIntClamped(process.env.MAX_SESSIONS, 10, 1, 50),
     maxBufferLines:
       overrides.maxBufferLines ?? parseIntClamped(process.env.MAX_BUFFER_LINES, 5000, 100, 50000),

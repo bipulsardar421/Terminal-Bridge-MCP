@@ -344,4 +344,315 @@ describe('Playwright xterm.js Screenshots, Browser Reconnect & Interactive TUI',
       await browser.close();
     }
   });
+
+  it('controls a mouse-enabled TUI via terminal_mouse (screenshot pixel click, drag, scroll) and terminal_keyboard shortcuts', async () => {
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`));
+    const client = new Client({ name: 'vitest-mouse-tui-client', version: '1.0.0' });
+    await client.connect(transport);
+
+    try {
+      const createRes = await client.callTool({
+        name: 'terminal_create',
+        arguments: { shell: 'powershell', cols: 88, rows: 26 },
+      });
+      const { sessionId } = JSON.parse(
+        (createRes.content[0] as { text: string }).text,
+      ) as { sessionId: string };
+
+      const fixturePath = path.join(PROJECT_ROOT, 'tests', 'fixtures', 'mouse-tui.mjs');
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: {
+          sessionId,
+          action: 'type',
+          text: `node "${fixturePath}"`,
+          pressEnter: true,
+        },
+      });
+
+      const deadline = Date.now() + 12_000;
+      let tuiReady = false;
+      while (Date.now() < deadline) {
+        const readRes = await client.callTool({
+          name: 'terminal_read',
+          arguments: { sessionId },
+        });
+        const parsed = JSON.parse((readRes.content[0] as { text: string }).text) as { text: string };
+        if (parsed.text.includes('TERMINALBRIDGE MOUSE + KEYBOARD TUI TEST')) {
+          tuiReady = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      expect(tuiReady).toBe(true);
+
+      // Verify terminal_status reports live SGR mouse tracking & DECCKM modes.
+      const statusRes = await client.callTool({
+        name: 'terminal_status',
+        arguments: { sessionId },
+      });
+      const statusObj = JSON.parse((statusRes.content[0] as { text: string }).text) as {
+        modes: {
+          mouseTracking: string;
+          mouseEncoding: string;
+          alternateScreen: boolean;
+          applicationCursorKeys: boolean;
+        };
+      };
+      expect(statusObj.modes.mouseTracking).toBe('any');
+      expect(statusObj.modes.mouseEncoding).toBe('sgr');
+      expect(statusObj.modes.alternateScreen).toBe(true);
+      expect(statusObj.modes.applicationCursorKeys).toBe(true);
+
+      // Capture screenshot #1 and read exact pixel grid metrics.
+      const shot1 = await client.callTool({
+        name: 'terminal_screenshot',
+        arguments: { sessionId, fullPage: false, includeTimestamp: true },
+      });
+      expect(shot1.isError).toBeFalsy();
+      const img1 = shot1.content.find((c) => c.type === 'image') as { data: string };
+      const meta1 = shot1.content.find((c) => c.type === 'text') as { text: string };
+      const parsedMeta1 = JSON.parse(meta1.text) as {
+        grid: {
+          offsetX: number;
+          offsetY: number;
+          cellWidth: number;
+          cellHeight: number;
+        };
+      };
+      expect(parsedMeta1.grid.cellWidth).toBeGreaterThan(4);
+      expect(parsedMeta1.grid.cellHeight).toBeGreaterThan(8);
+
+      // Click Button B (row 6, col 10) using PNG screenshot pixel coordinates (x, y).
+      const btnBPixelX = Math.round(parsedMeta1.grid.offsetX + (10 - 0.5) * parsedMeta1.grid.cellWidth);
+      const btnBPixelY = Math.round(parsedMeta1.grid.offsetY + (6 - 0.5) * parsedMeta1.grid.cellHeight);
+
+      const clickRes = await client.callTool({
+        name: 'terminal_mouse',
+        arguments: {
+          sessionId,
+          action: 'click',
+          x: btnBPixelX,
+          y: btnBPixelY,
+        },
+      });
+      expect(clickRes.isError).toBeFalsy();
+      const clickJson = JSON.parse((clickRes.content[0] as { text: string }).text) as {
+        deliveredToPty: boolean;
+        col: number;
+        row: number;
+      };
+      expect(clickJson.deliveredToPty).toBe(true);
+      expect(clickJson.col).toBe(10);
+      expect(clickJson.row).toBe(6);
+
+      // Scroll wheel up 2 ticks and drag from (4,4) to (14,8).
+      await client.callTool({
+        name: 'terminal_mouse',
+        arguments: {
+          sessionId,
+          action: 'scroll',
+          col: 10,
+          row: 6,
+          scrollDirection: 'up',
+          scrollAmount: 2,
+        },
+      });
+
+      await client.callTool({
+        name: 'terminal_mouse',
+        arguments: {
+          sessionId,
+          action: 'drag',
+          col: 4,
+          row: 4,
+          toCol: 14,
+          toRow: 8,
+        },
+      });
+
+      // Test extended keyboard inputs: F2, Shift+Tab, Alt+x, Ctrl+Right, and DECCKM UP.
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'press', key: 'F2' },
+      });
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'shortcut', shortcut: 'Shift+Tab' },
+      });
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'shortcut', shortcut: 'Alt+x' },
+      });
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'press', key: 'UP' },
+      });
+
+      const updateDeadline = Date.now() + 8000;
+      let finalRead = '';
+      while (Date.now() < updateDeadline) {
+        const readRes = await client.callTool({
+          name: 'terminal_read',
+          arguments: { sessionId },
+        });
+        finalRead = (JSON.parse((readRes.content[0] as { text: string }).text) as { text: string }).text;
+        if (
+          finalRead.includes('BTN_B@10,6') &&
+          finalRead.includes('SCROLL_COUNT: 2') &&
+          finalRead.includes('DRAGGED:4,4->14,8') &&
+          finalRead.includes('LAST_KEY: APP_UP')
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(finalRead).toContain('BTN_B@10,6');
+      expect(finalRead).toContain('SCROLL_COUNT: 2');
+      expect(finalRead).toContain('DRAGGED:4,4->14,8');
+      expect(finalRead).toContain('LAST_KEY: APP_UP');
+
+      // Capture screenshot #2 and verify visual difference.
+      const shot2 = await client.callTool({
+        name: 'terminal_screenshot',
+        arguments: { sessionId, fullPage: false, includeTimestamp: true },
+      });
+      const img2 = shot2.content.find((c) => c.type === 'image') as { data: string };
+      expect(Buffer.compare(Buffer.from(img1.data, 'base64'), Buffer.from(img2.data, 'base64'))).not.toBe(0);
+
+      // Quit TUI cleanly via Ctrl+C shortcut.
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: { sessionId, action: 'shortcut', shortcut: 'Ctrl+C' },
+      });
+      const exitDeadline = Date.now() + 6000;
+      let exited = false;
+      while (Date.now() < exitDeadline) {
+        const readRes = await client.callTool({
+          name: 'terminal_read',
+          arguments: { sessionId },
+        });
+        if ((readRes.content[0] as { text: string }).text.includes('MOUSE_TUI_EXITED')) {
+          exited = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(exited).toBe(true);
+
+      await client.callTool({ name: 'terminal_close', arguments: { sessionId } });
+    } finally {
+      await client.close();
+      await transport.close();
+    }
+  });
+
+  it('handles non-tracking xterm.js viewport scrollback and text selection safely without polluting the shell', async () => {
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`));
+    const client = new Client({ name: 'vitest-scrollback-client', version: '1.0.0' });
+    await client.connect(transport);
+
+    try {
+      const createRes = await client.callTool({
+        name: 'terminal_create',
+        arguments: { shell: 'cmd', cols: 80, rows: 20 },
+      });
+      const { sessionId } = JSON.parse(
+        (createRes.content[0] as { text: string }).text,
+      ) as { sessionId: string };
+
+      await client.callTool({
+        name: 'terminal_keyboard',
+        arguments: {
+          sessionId,
+          action: 'type',
+          text: 'for /L %i in (1,1,50) do @echo SCROLL_LINE_%i',
+          pressEnter: true,
+        },
+      });
+
+      const deadline = Date.now() + 10_000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        const readRes = await client.callTool({
+          name: 'terminal_read',
+          arguments: { sessionId },
+        });
+        if ((readRes.content[0] as { text: string }).text.includes('SCROLL_LINE_50')) {
+          ready = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(ready).toBe(true);
+
+      // Scroll up in xterm.js viewport (mouseTracking === 'none').
+      const scrollRes = await client.callTool({
+        name: 'terminal_mouse',
+        arguments: {
+          sessionId,
+          action: 'scroll',
+          scrollDirection: 'up',
+          scrollAmount: 15,
+        },
+      });
+      expect(scrollRes.isError).toBeFalsy();
+      const scrollJson = JSON.parse((scrollRes.content[0] as { text: string }).text) as {
+        deliveredToPty: boolean;
+        mode: string;
+        renderer: { viewportY: number; baseY: number };
+      };
+      expect(scrollJson.deliveredToPty).toBe(false);
+      expect(scrollJson.mode).toBe('xterm_viewport');
+      expect(scrollJson.renderer.viewportY).toBeLessThan(scrollJson.renderer.baseY);
+
+      // Select text on row 2 in xterm.js without injecting escape bytes into CMD.
+      const dragRes = await client.callTool({
+        name: 'terminal_mouse',
+        arguments: {
+          sessionId,
+          action: 'drag',
+          col: 1,
+          row: 2,
+          toCol: 25,
+          toRow: 2,
+        },
+      });
+      const dragJson = JSON.parse((dragRes.content[0] as { text: string }).text) as {
+        deliveredToPty: boolean;
+        mode: string;
+        renderer: { selectedText: string };
+      };
+      expect(dragJson.deliveredToPty).toBe(false);
+      expect(dragJson.mode).toBe('xterm_viewport');
+      expect(dragJson.renderer.selectedText.trim().length).toBeGreaterThan(0);
+
+      // Verify CMD prompt remains completely clean and responsive.
+      const beforeCheckSeq = JSON.parse(
+        ((await client.callTool({ name: 'terminal_read', arguments: { sessionId } }))
+          .content[0] as { text: string }).text,
+      ).seq as number;
+      await client.callTool({
+        name: 'terminal_write',
+        arguments: { sessionId, text: 'echo CMD_CLEAN_AFTER_MOUSE', appendNewline: true },
+      });
+      const cmdDeadline = Date.now() + 8000;
+      let cleanText = '';
+      while (Date.now() < cmdDeadline) {
+        const readRes = await client.callTool({
+          name: 'terminal_read',
+          arguments: { sessionId, since: beforeCheckSeq },
+        });
+        cleanText = (JSON.parse((readRes.content[0] as { text: string }).text) as { text: string }).text;
+        if (cleanText.includes('CMD_CLEAN_AFTER_MOUSE')) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(cleanText).toContain('CMD_CLEAN_AFTER_MOUSE');
+
+      await client.callTool({ name: 'terminal_close', arguments: { sessionId } });
+    } finally {
+      await client.close();
+      await transport.close();
+    }
+  });
 });
