@@ -173,3 +173,6 @@ npm test
 - **Playwright browser error**: TerminalBridge checks for Playwright's bundled Chromium first, then falls back automatically to `msedge` or `chrome`. You can explicitly set `PLAYWRIGHT_CHANNEL=msedge` or run `npx playwright install chromium`.
 - **WSL not starting**: Ensure WSL is initialized (`wsl.exe --status`) and a Linux distribution is installed.
 - **STDIO MCP JSON parse errors**: Never configure `LOG_FILE` or custom scripts to write to `stdout`. TerminalBridge directs all Pino logs strictly to `stderr` and `./logs/terminalbridge.log`.
+
+## If you liked the project, please give support:
+- https://lnkd.in/p/dsFbvA4g
